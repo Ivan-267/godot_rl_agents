@@ -19,8 +19,8 @@ class StableBaselinesGodotEnv(VecEnv):
         **kwargs,
     ) -> None:
         # If we are doing editor training, n_parallel must be 1
-        if env_path is None and n_parallel > 1:
-            raise ValueError("You must provide the path to a exported game executable if n_parallel > 1")
+        # if env_path is None and n_parallel > 1:
+        #     raise ValueError("You must provide the path to a exported game executable if n_parallel > 1")
 
         # Define the default port
         port = kwargs.pop("port", GodotEnv.DEFAULT_PORT)
@@ -30,7 +30,7 @@ class StableBaselinesGodotEnv(VecEnv):
             GodotEnv(
                 env_path=env_path,
                 convert_action_space=True,
-                port=port + p,
+                port=port,# + p,
                 seed=seed + p,
                 **kwargs,
             )

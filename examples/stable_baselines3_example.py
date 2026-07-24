@@ -7,8 +7,10 @@ from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import CheckpointCallback
 from stable_baselines3.common.vec_env.vec_monitor import VecMonitor
 
+from godot_rl.core.godot_env import GodotEnv
 from godot_rl.core.utils import can_import
 from godot_rl.wrappers.onnx.stable_baselines_export import export_model_as_onnx
+from godot_rl.wrappers.sbg_multi_sync_wrapper import SBGMultiSyncEnv
 from godot_rl.wrappers.stable_baselines_wrapper import StableBaselinesGodotEnv
 
 # To download the env source and binary:
@@ -112,6 +114,7 @@ parser.add_argument(
     type=int,
     help="How many instances of the environment executable to " "launch - requires --env_path to be set if > 1.",
 )
+# Hyperparameter args
 parser.add_argument("--learning_rate", default=0.0003, type=float, help="The learning rate (default 0.0003)")
 parser.add_argument(
     "--n_steps",
@@ -134,22 +137,42 @@ parser.add_argument(
     type=float,
     help="The clipping range (default 0.2). This limits the policy changes per update",
 )
+# Multiserver training args
+parser.add_argument(
+    "--n_policies", default=1, type=int, help="If set to larger than 1, enables multi-server training mode."
+)
+parser.add_argument(
+    "--port",
+    default=GodotEnv.DEFAULT_PORT,
+    type=int,
+    help="Changes the base port (not meant to be used with in-editor training). Exact ports used are adjusted during startup.",
+)
+
 
 args, extras = parser.parse_known_args()
+
+
+use_multisync_env = args.n_policies > 1
 
 
 def handle_onnx_export():
     # Enforce the extension of onnx and zip when saving model to avoid potential conflicts in case of same name
     # and extension used for both
     if args.onnx_export_path is not None:
-        path_onnx = pathlib.Path(args.onnx_export_path).with_suffix(".onnx")
+        path: pathlib.Path = pathlib.Path(args.onnx_export_path)
+        if use_multisync_env:
+            path = path.with_name(path.stem + f"_{policy_name}")
+        path_onnx = path.with_suffix(".onnx")
         print("Exporting onnx to: " + os.path.abspath(path_onnx))
         export_model_as_onnx(model, str(path_onnx))
 
 
 def handle_model_save():
     if args.save_model_path is not None:
-        zip_save_path = pathlib.Path(args.save_model_path).with_suffix(".zip")
+        zip_save_path: pathlib.Path = pathlib.Path(args.save_model_path)
+        if use_multisync_env:
+            zip_save_path = zip_save_path.with_name(zip_save_path.stem + f"_{policy_name}")
+        zip_save_path = zip_save_path.with_suffix(".zip")
         print("Saving model to: " + os.path.abspath(zip_save_path))
         model.save(zip_save_path)
 
@@ -168,8 +191,39 @@ def cleanup():
     close_env()
 
 
+if args.inference and args.resume_model_path is None:
+    raise parser.error("Using --inference requires --resume_model_path to be set.")
+
+if args.env_path is None and args.viz:
+    print("Info: Using --viz without --env_path set has no effect, in-editor training will always render.")
+
+env_args = {
+    "env_path": args.env_path,
+    "show_window": args.viz,
+    "seed": args.seed,
+    "n_parallel": args.n_parallel,
+    "speedup": args.speedup,
+    "action_repeat": args.action_repeat,
+    "port": args.port,
+}
+
+policy_name: str = ""
+
+if use_multisync_env:
+    env_args["n_policies"] = args.n_policies
+    env = SBGMultiSyncEnv(**env_args)
+    policy_name = env.get_agent_policy_name()
+else:
+    env = StableBaselinesGodotEnv(**env_args)
+env = VecMonitor(env)
+
+
+if use_multisync_env:
+    args.experiment_name += f"_{policy_name}"
+
 path_checkpoint = os.path.join(args.experiment_dir, args.experiment_name + "_checkpoints")
 abs_path_checkpoint = os.path.abspath(path_checkpoint)
+
 
 # Prevent overwriting existing checkpoints when starting a new experiment if checkpoint saving is enabled
 if args.save_checkpoint_frequency is not None and os.path.isdir(path_checkpoint):
@@ -179,22 +233,6 @@ if args.save_checkpoint_frequency is not None and os.path.isdir(path_checkpoint)
         "or if previous checkpoints are not needed anymore, "
         "remove the folder containing the checkpoints. "
     )
-
-if args.inference and args.resume_model_path is None:
-    raise parser.error("Using --inference requires --resume_model_path to be set.")
-
-if args.env_path is None and args.viz:
-    print("Info: Using --viz without --env_path set has no effect, in-editor training will always render.")
-
-env = StableBaselinesGodotEnv(
-    env_path=args.env_path,
-    show_window=args.viz,
-    seed=args.seed,
-    n_parallel=args.n_parallel,
-    speedup=args.speedup,
-    action_repeat=args.action_repeat,
-)
-env = VecMonitor(env)
 
 
 # LR schedule code snippet from:
@@ -236,6 +274,9 @@ if args.resume_model_path is None:
     )
 else:
     path_zip = pathlib.Path(args.resume_model_path)
+    if use_multisync_env:
+        path_zip = path_zip.with_name(path_zip.stem + f"_{policy_name}")
+
     print("Loading model: " + os.path.abspath(path_zip))
     model = PPO.load(path_zip, env=env, tensorboard_log=args.experiment_dir)
 
